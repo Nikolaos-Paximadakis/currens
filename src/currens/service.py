@@ -5,7 +5,7 @@ import math
 import os
 import sqlite3
 import sys
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -15,9 +15,12 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from currens.apis.rate_sources import (
+    get_ecb_rates_for_currencies,
     get_exchange_rates_from_european_central_bank,
     get_exchange_rates_from_riksbank,
+    get_riksbank_group_rates,
     get_swedish_bank_days,
+    riksbank_group_chunks,
 )
 from currens.errors import (
     RateNotPublishedError,
@@ -292,12 +295,19 @@ def ensure_rates(
     db_path: str | Path | None = None,
 ) -> None:
     configure_service_database(db_path)
-    for base_currency, target_currency in pairs:
-        base_currency_id = _currency_id_from_code(base_currency)
-        rate_currency_id = _currency_id_from_code(target_currency)
-        if base_currency_id == rate_currency_id:
-            continue
-        _require_provider_route(base_currency_id, rate_currency_id)
+    planned, deferred_error = _plan_pairs(pairs)
+    prefetched = _prefetch(
+        [
+            _PlannedFetch(base_currency_id, rate_currency_id, start_date, end_date)
+            for base_currency_id, rate_currency_id in planned
+            if not _has_complete_coverage(
+                base_currency_id, rate_currency_id, start_date, end_date
+            )
+        ]
+    )
+    for base_currency_id, rate_currency_id in planned:
+        # Checked again: a pair stored just before (the same pair, or its reverse) may
+        # cover this one now.
         if _has_complete_coverage(
             base_currency_id, rate_currency_id, start_date, end_date
         ):
@@ -308,7 +318,10 @@ def ensure_rates(
             start_date=start_date,
             end_date=end_date,
             required_dates=None,
+            prefetched=prefetched,
         )
+    if deferred_error is not None:
+        raise deferred_error
 
 
 def ensure_rates_for_dates(
@@ -322,18 +335,29 @@ def ensure_rates_for_dates(
     if not normalized_dates:
         return
 
-    for base_currency, target_currency in pairs:
-        base_currency_id = _currency_id_from_code(base_currency)
-        rate_currency_id = _currency_id_from_code(target_currency)
-        if base_currency_id == rate_currency_id:
-            continue
-        _require_provider_route(base_currency_id, rate_currency_id)
+    planned, deferred_error = _plan_pairs(pairs)
+    plans: list[_PlannedFetch] = []
+    for base_currency_id, rate_currency_id in planned:
+        missing_dates = _missing_dates(
+            base_currency_id, rate_currency_id, normalized_dates
+        )
+        if missing_dates:
+            plans.append(
+                _PlannedFetch(
+                    base_currency_id,
+                    rate_currency_id,
+                    min(missing_dates),
+                    max(missing_dates),
+                )
+            )
+    prefetched = _prefetch(plans)
 
-        missing_dates = [
-            current_date
-            for current_date in normalized_dates
-            if _lookup_rate(base_currency_id, rate_currency_id, current_date) is None
-        ]
+    for base_currency_id, rate_currency_id in planned:
+        # Worked out again: a pair stored just before (the same pair, or its reverse) may
+        # have filled some of these dates.
+        missing_dates = _missing_dates(
+            base_currency_id, rate_currency_id, normalized_dates
+        )
         if not missing_dates:
             continue
 
@@ -343,21 +367,170 @@ def ensure_rates_for_dates(
             start_date=min(missing_dates),
             end_date=max(missing_dates),
             required_dates=missing_dates,
+            prefetched=prefetched,
         )
 
-        unresolved_dates = [
-            current_date
-            for current_date in missing_dates
-            if _lookup_rate(base_currency_id, rate_currency_id, current_date) is None
-        ]
+        unresolved_dates = _missing_dates(
+            base_currency_id, rate_currency_id, missing_dates
+        )
         if unresolved_dates:
             missing_labels = ", ".join(
                 value.isoformat() for value in unresolved_dates[:5]
             )
             raise RateNotPublishedError(
                 "Exchange rate provider did not return exact-date coverage for "
-                f"{base_currency}->{target_currency}. Missing dates include: {missing_labels}"
+                f"{_code_from_id(base_currency_id)}->{_code_from_id(rate_currency_id)}. "
+                f"Missing dates include: {missing_labels}"
             )
+    if deferred_error is not None:
+        raise deferred_error
+
+
+def _missing_dates(
+    base_currency_id: int, rate_currency_id: int, dates: Iterable[date]
+) -> list[date]:
+    return [
+        current_date
+        for current_date in dates
+        if _lookup_rate(base_currency_id, rate_currency_id, current_date) is None
+    ]
+
+
+def _plan_pairs(
+    pairs: Iterable[tuple[str, str]],
+) -> tuple[list[tuple[int, int]], Exception | None]:
+    """The pairs to prefetch and process, in caller order, up to the first that cannot be (#41).
+
+    Batching reads every pair before fetching any, yet a pair's error must still come after
+    the pairs before it are stored, as when each pair was fetched in turn. So the first
+    error (an unknown currency, a pair no provider publishes, or one raised while iterating
+    `pairs`) is returned, to raise once those pairs are done. Same-currency pairs are
+    dropped: they need no rate.
+    """
+    planned: list[tuple[int, int]] = []
+    try:
+        for base_currency, target_currency in pairs:
+            base_currency_id = _currency_id_from_code(base_currency)
+            rate_currency_id = _currency_id_from_code(target_currency)
+            if base_currency_id == rate_currency_id:
+                continue
+            _require_provider_route(base_currency_id, rate_currency_id)
+            planned.append((base_currency_id, rate_currency_id))
+    except Exception as exc:  # re-raised by the caller, after the pairs before it
+        return planned, exc
+    return planned, None
+
+
+@dataclass(frozen=True)
+class _PlannedFetch:
+    base_currency_id: int
+    rate_currency_id: int
+    start_date: date
+    end_date: date
+
+
+class _Prefetched:
+    """Provider rows fetched in batches for several pairs (#41), handed to each pair in turn.
+
+    Each series is kept with the range it was fetched for, or with the error its batch (or,
+    for the ECB, that series alone) failed with.
+    """
+
+    def __init__(self) -> None:
+        self._series: dict[
+            tuple[RateProvider, str],
+            tuple[date, date, list[object] | RateProviderUnavailableError],
+        ] = {}
+
+    def add(
+        self,
+        provider: RateProvider,
+        start_date: date,
+        end_date: date,
+        results: Mapping[str, Sequence[object] | RateProviderUnavailableError],
+    ) -> None:
+        for code, rows in results.items():
+            self._series[(provider, code)] = (
+                start_date,
+                end_date,
+                rows if isinstance(rows, RateProviderUnavailableError) else list(rows),
+            )
+
+    def rows(
+        self, provider: RateProvider, code: str, start_date: date, end_date: date
+    ) -> list[object] | None:
+        """The series' rows from start_date to end_date, or None when they were not
+        prefetched (the pair then fetches them itself, as before #41).
+
+        :raises RateProviderUnavailableError: the error the series' batch failed with
+        """
+        entry = self._series.get((provider, code))
+        if entry is None or start_date < entry[0] or end_date > entry[1]:
+            return None
+        rows = entry[2]
+        if isinstance(rows, RateProviderUnavailableError):
+            raise rows
+        # Only the pair's own range: the batch covers every pair's, and a date outside it
+        # must neither be stored for this pair nor count toward its coverage.
+        return [row for row in rows if _row_within(row, start_date, end_date)]
+
+
+def _row_within(row: object, start_date: date, end_date: date) -> bool:
+    """Whether a raw provider row falls in start_date..end_date. A row whose date cannot
+    be read is kept, so the pair's own checks reject it rather than drop it unseen."""
+    try:
+        when = _coerce_date(row.get("date")) if is_mapping(row) else None
+    except (ValueError, TypeError):
+        return True
+    return when is None or start_date <= when <= end_date
+
+
+def _provider_series(
+    base_currency_id: int, rate_currency_id: int
+) -> tuple[RateProvider, str]:
+    """The provider of a pair and the currency naming its one series there: the ECB's
+    EUR->X key (EUR/SEK included) or the Riksbank's SEK<X>PMI. Batches group by these."""
+    provider = _require_provider_route(base_currency_id, rate_currency_id)
+    anchor = EUR_CURRENCY_ID if provider == "ECB" else SEK_CURRENCY_ID
+    foreign = rate_currency_id if base_currency_id == anchor else base_currency_id
+    return provider, _code_from_id(foreign)
+
+
+def _prefetch(plans: Sequence[_PlannedFetch]) -> _Prefetched:
+    """Fetch the series of every planned pair in one batch per provider (#41).
+
+    A provider is batched only when that saves calls: the ECB for two or more series, the
+    Riksbank when group 130 needs fewer calls (one per year of the range) than one per
+    series. A series not batched is fetched by its pair, as before. A failed batch is kept
+    as the error of each of its series, raised when the first of their pairs is reached.
+    """
+    prefetched = _Prefetched()
+    groups: dict[RateProvider, list[tuple[str, _PlannedFetch]]] = {}
+    for plan in plans:
+        provider, code = _provider_series(plan.base_currency_id, plan.rate_currency_id)
+        groups.setdefault(provider, []).append((code, plan))
+    for provider, members in groups.items():
+        codes = sorted({code for code, _ in members})
+        start_date = min(plan.start_date for _, plan in members)
+        end_date = max(plan.end_date for _, plan in members)
+        if len(codes) < 2:
+            continue
+        if provider == "Riksbank" and len(
+            riksbank_group_chunks(start_date, end_date)
+        ) >= len(codes):
+            continue
+        results: Mapping[str, Sequence[object] | RateProviderUnavailableError]
+        try:
+            if provider == "ECB":
+                results = get_ecb_rates_for_currencies(
+                    codes, start_date.isoformat(), end_date.isoformat()
+                )
+            else:
+                results = get_riksbank_group_rates(codes, start_date, end_date)
+        except RateProviderUnavailableError as exc:
+            results = dict.fromkeys(codes, exc)
+        prefetched.add(provider, start_date, end_date, results)
+    return prefetched
 
 
 def has_rate(
@@ -756,6 +929,7 @@ def _fetch_and_store_pair(
     start_date: date,
     end_date: date,
     required_dates: Iterable[date] | None,
+    prefetched: _Prefetched | None = None,
 ) -> None:
     fetched_records = _fetch_pair_from_provider(
         base_currency_id=base_currency_id,
@@ -763,6 +937,7 @@ def _fetch_and_store_pair(
         start_date=start_date,
         end_date=end_date,
         required_dates=required_dates,
+        prefetched=prefetched,
     )
     with _connect(_current_db_path()) as connection:
         connection.executemany(
@@ -806,6 +981,7 @@ def _fetch_pair_from_provider(
     start_date: date,
     end_date: date,
     required_dates: Iterable[date] | None,
+    prefetched: _Prefetched | None = None,
 ) -> list[ExchangeRateRecord]:
     provider = _require_provider_route(base_currency_id, rate_currency_id)
     if provider == "ECB":
@@ -814,6 +990,7 @@ def _fetch_pair_from_provider(
             rate_currency_id=rate_currency_id,
             start_date=start_date,
             end_date=end_date,
+            prefetched=prefetched,
         )
     else:
         fetched = _fetch_from_riksbank(
@@ -821,6 +998,7 @@ def _fetch_pair_from_provider(
             rate_currency_id=rate_currency_id,
             start_date=start_date,
             end_date=end_date,
+            prefetched=prefetched,
         )
 
     expected_dates = (
@@ -929,16 +1107,25 @@ def _fetch_from_ecb(
     rate_currency_id: int,
     start_date: date,
     end_date: date,
+    prefetched: _Prefetched | None = None,
 ) -> list[ExchangeRateRecord]:
     is_reversed = rate_currency_id == EUR_CURRENCY_ID
     api_base_currency_id = EUR_CURRENCY_ID if is_reversed else base_currency_id
     api_rate_currency_id = base_currency_id if is_reversed else rate_currency_id
-    rows = get_exchange_rates_from_european_central_bank(
-        api_base_currency_id,
-        api_rate_currency_id,
-        start_date.isoformat(),
-        end_date.isoformat(),
+    rows: object = (
+        None
+        if prefetched is None
+        else prefetched.rows(
+            "ECB", _code_from_id(api_rate_currency_id), start_date, end_date
+        )
     )
+    if rows is None:
+        rows = get_exchange_rates_from_european_central_bank(
+            api_base_currency_id,
+            api_rate_currency_id,
+            start_date.isoformat(),
+            end_date.isoformat(),
+        )
     return _normalize_provider_rows(
         rows=rows,
         source="EuropeanCentralBank",
@@ -958,6 +1145,7 @@ def _fetch_from_riksbank(
     rate_currency_id: int,
     start_date: date,
     end_date: date,
+    prefetched: _Prefetched | None = None,
 ) -> list[ExchangeRateRecord]:
     # Riksbank series (e.g. SEKUSDPMI) quote SEK per 1 unit of the foreign currency,
     # so they are already X->SEK and only SEK->X needs the reciprocal.
@@ -970,11 +1158,19 @@ def _fetch_from_riksbank(
     else:
         raise ValueError("Riksbank fetch requires SEK as the base or rate currency.")
 
-    rows = get_exchange_rates_from_riksbank(
-        foreign_currency_id,
-        start_date.isoformat(),
-        end_date.isoformat(),
+    rows: object = (
+        None
+        if prefetched is None
+        else prefetched.rows(
+            "Riksbank", _code_from_id(foreign_currency_id), start_date, end_date
+        )
     )
+    if rows is None:
+        rows = get_exchange_rates_from_riksbank(
+            foreign_currency_id,
+            start_date.isoformat(),
+            end_date.isoformat(),
+        )
     return _normalize_provider_rows(
         rows=rows,
         source="Riksbank",

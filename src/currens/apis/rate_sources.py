@@ -3,6 +3,8 @@ This module contains functions to fetch data from external APIs.
 """
 
 import json
+from collections.abc import Collection
+from datetime import date, timedelta
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -11,6 +13,14 @@ from urllib.request import urlopen
 from currens.errors import RateProviderUnavailableError, UnsupportedCurrencyError
 from currens.utils.currency import get_currency_iso_code_by_id
 from currens.utils.narrowing import is_list, is_mapping, item
+
+# A batch answer is larger than a one-pair answer: 29 ECB series over 11 years took 19 s.
+_DEFAULT_TIMEOUT_SECONDS = 10
+_BATCH_TIMEOUT_SECONDS = 60
+# SWEA refuses a group interval longer than one year (HTTP 400); 365 dates always fit.
+RIKSBANK_GROUP_MAX_DAYS = 365
+_ECB_ENTRYPOINT = "https://data-api.ecb.europa.eu/service/data/EXR"
+_RIKSBANK_ENTRYPOINT = "https://api.riksbank.se/swea/v1"
 
 
 def get_exchange_rates_from_riksbank(
@@ -30,7 +40,7 @@ def get_exchange_rates_from_riksbank(
     # Group 130 names every series SEK<CUR>PMI, quoting SEK per 1 unit of <CUR> (#24).
     series_id = f"SEK{symbol}PMI"
 
-    url = f"https://api.riksbank.se/swea/v1/Observations/{series_id}/{start_date}"
+    url = f"{_RIKSBANK_ENTRYPOINT}/Observations/{series_id}/{start_date}"
     if end_date:
         url += f"/{end_date}"
     data = _load_json(url)
@@ -46,7 +56,7 @@ def get_swedish_bank_days(start_date: str, end_date: str) -> dict[str, bool]:
     :return: {"YYYY-MM-DD": is_bank_day} for every date in the range
     :raises RateProviderUnavailableError: if the calendar could not be fetched or read
     """
-    url = f"https://api.riksbank.se/swea/v1/CalendarDays/{start_date}/{end_date}"
+    url = f"{_RIKSBANK_ENTRYPOINT}/CalendarDays/{start_date}/{end_date}"
     data = _load_json(url)
     days: dict[str, object] = {}
     try:
@@ -146,7 +156,199 @@ def get_exchange_rates_from_european_central_bank(
     return date_value_pairs
 
 
-def _load_json(url: str) -> object:
+def riksbank_group_chunks(start_date: date, end_date: date) -> list[tuple[date, date]]:
+    """Split start_date..end_date (inclusive) into consecutive, non-overlapping intervals
+    of at most RIKSBANK_GROUP_MAX_DAYS dates each, the most SWEA serves for a group."""
+    chunks: list[tuple[date, date]] = []
+    current = start_date
+    while current <= end_date:
+        chunk_end = min(end_date, current + timedelta(days=RIKSBANK_GROUP_MAX_DAYS - 1))
+        chunks.append((current, chunk_end))
+        current = chunk_end + timedelta(days=1)
+    return chunks
+
+
+def get_riksbank_group_rates(
+    foreign_currencies: Collection[str], start_date: date, end_date: date
+) -> dict[str, list[object]]:
+    """Riksbank rows for several SEK<CUR>PMI series at once, from group 130 (#41).
+
+    One SWEA `Observations/ByGroup/130` call per chunk of `riksbank_group_chunks`, in place
+    of one call per series. Group 130 also holds series currens does not use (SEKETT,
+    closed currencies); their rows are dropped unread.
+    :param foreign_currencies: ISO codes; each series quotes SEK per 1 unit of the currency
+    :return: {code: raw rows ({"date", "value", ...}, checked by the caller)} with every
+        requested code present, empty when nothing is published for it
+    :raises RateProviderUnavailableError: if a chunk could not be fetched, or holds a row
+        that cannot be told apart by its series
+    """
+    series_codes = {f"SEK{code}PMI": code for code in foreign_currencies}
+    rows: dict[str, list[object]] = {code: [] for code in foreign_currencies}
+    for chunk_start, chunk_end in riksbank_group_chunks(start_date, end_date):
+        url = (
+            f"{_RIKSBANK_ENTRYPOINT}/Observations/ByGroup/130/"
+            f"{chunk_start.isoformat()}/{chunk_end.isoformat()}"
+        )
+        data = _load_json(url, timeout=_BATCH_TIMEOUT_SECONDS)
+        # 204 No Content: no series has a rate in this chunk (e.g. a Riksbank holiday).
+        if data is None:
+            continue
+        if not is_list(data):
+            raise RateProviderUnavailableError(
+                f"Unexpected Riksbank group response for {url}: expected a list, got {data!r}"
+            )
+        for row in data:
+            series_id = row.get("seriesId") if is_mapping(row) else None
+            # A row without its series cannot be given to a pair, and skipping it could
+            # read as "not published" for the pair it belonged to.
+            if not isinstance(series_id, str):
+                raise RateProviderUnavailableError(
+                    f"Riksbank group row without a series id from {url}: {row!r}"
+                )
+            code = series_codes.get(series_id)
+            if code is not None:
+                rows[code].append(row)
+    return rows
+
+
+_ECB_SERIES_DIMENSIONS = (
+    "FREQ",
+    "CURRENCY",
+    "CURRENCY_DENOM",
+    "EXR_TYPE",
+    "EXR_SUFFIX",
+)
+
+
+def get_ecb_rates_for_currencies(
+    rate_currencies: Collection[str], start_date: str, end_date: str
+) -> dict[str, list[dict[str, object]] | RateProviderUnavailableError]:
+    """ECB rows for several EUR->X series at once, through one `+` key (#41).
+
+    The answer lists the series under keys like `0:N:0:0:0`, where N indexes the CURRENCY
+    values of `structure.dimensions.series` (sorted by the ECB, not in request order), and
+    one time axis for all of them: a series without a fixing on a date omits its key.
+    :param rate_currencies: ISO codes (not EUR); each series quotes them per 1 EUR
+    :return: {code: rows of {"date", "value"}, or the error that series alone failed with},
+        with every requested code present, empty when nothing is published for it
+    :raises RateProviderUnavailableError: if the ECB could not be reached, or the shared
+        structure of its answer is unreadable
+    """
+    codes = sorted(set(rate_currencies))
+    key = f"D.{'+'.join(codes)}.EUR.SP00.A"
+    parameters = {
+        "startPeriod": start_date,
+        "endPeriod": end_date,
+        "format": "jsondata",
+        "detail": "dataonly",
+    }
+    data = _load_json(
+        f"{_ECB_ENTRYPOINT}/{key}?{urlencode(parameters)}",
+        timeout=_BATCH_TIMEOUT_SECONDS,
+    )
+    results: dict[str, list[dict[str, object]] | RateProviderUnavailableError] = {
+        code: [] for code in codes
+    }
+    # The ECB answers 200 with an empty body when no series has a fixing in the range.
+    if data is None:
+        return results
+    try:
+        dimensions = item(item(data, "structure"), "dimensions")
+        series_dimensions = item(dimensions, "series")
+        time_periods = item(item(item(dimensions, "observation"), 0), "values")
+        series = item(item(item(data, "dataSets"), 0), "series")
+        if (
+            not is_list(series_dimensions)
+            or not is_list(time_periods)
+            or not is_mapping(series)
+        ):
+            raise TypeError("series dimensions, periods or series have the wrong type")
+        dimension_values: dict[str, list[str]] = {}
+        for dimension in series_dimensions:
+            values = item(dimension, "values")
+            if not is_list(values):
+                raise TypeError(f"dimension values {values!r} are not a list")
+            dimension_values[str(item(dimension, "id"))] = [
+                str(item(value, "id")) for value in values
+            ]
+        dates = [str(item(period, "id")) for period in time_periods]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RateProviderUnavailableError(
+            f"Unexpected ECB response shape for {key}: {exc!r}"
+        ) from exc
+    # The positions in a series key follow the series dimensions, in this order.
+    if tuple(dimension_values) != _ECB_SERIES_DIMENSIONS or any(
+        dimension_values[name] != [fixed]
+        for name, fixed in (
+            ("FREQ", "D"),
+            ("CURRENCY_DENOM", "EUR"),
+            ("EXR_TYPE", "SP00"),
+            ("EXR_SUFFIX", "A"),
+        )
+    ):
+        raise RateProviderUnavailableError(
+            f"Unexpected ECB series dimensions for {key}: {dimension_values!r}"
+        )
+    currencies = dimension_values["CURRENCY"]
+    seen: set[str] = set()
+    for series_key, body in series.items():
+        parts = str(series_key).split(":")
+        if (
+            len(parts) != len(_ECB_SERIES_DIMENSIONS)
+            or parts[0] != "0"
+            or parts[2:] != ["0", "0", "0"]
+            or not parts[1].isdigit()
+            or int(parts[1]) >= len(currencies)
+        ):
+            raise RateProviderUnavailableError(
+                f"Unexpected ECB series key {series_key!r} for {key}"
+            )
+        code = currencies[int(parts[1])]
+        if code not in results:
+            raise RateProviderUnavailableError(
+                f"ECB returned a series for {code}, which {key} did not ask for"
+            )
+        if code in seen:
+            raise RateProviderUnavailableError(
+                f"ECB returned two series for {code} in {key}"
+            )
+        seen.add(code)
+        results[code] = _ecb_series_rows(body, dates, f"D.{code}.EUR.SP00.A")
+    return results
+
+
+def _ecb_series_rows(
+    body: object, dates: list[str], key: str
+) -> list[dict[str, object]] | RateProviderUnavailableError:
+    """The {"date", "value"} rows of one series of a batch answer, or why it is unreadable.
+
+    The series may skip dates of the shared time axis, but every key it has must name one.
+    """
+    observations = body.get("observations") if is_mapping(body) else None
+    if not is_mapping(observations):
+        return RateProviderUnavailableError(
+            f"Unexpected ECB series for {key}: {body!r}"
+        )
+    rows: list[dict[str, object]] = []
+    for index in sorted(observations, key=str):
+        position = str(index)
+        if not position.isdigit() or int(position) >= len(dates):
+            return RateProviderUnavailableError(
+                f"ECB observation key {position!r} for {key} names none of its "
+                f"{len(dates)} periods"
+            )
+        observation = observations[index]
+        day = dates[int(position)]
+        if not is_list(observation) or not observation:
+            return RateProviderUnavailableError(
+                f"Unexpected ECB observation for {key} on {day}: {observation!r}"
+            )
+        rows.append({"date": day, "value": observation[0]})
+    rows.sort(key=lambda row: str(row["date"]))
+    return rows
+
+
+def _load_json(url: str, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> object:
     """Fetch and decode a JSON response.
 
     Returns None when the provider answers successfully with no content (HTTP 204, or an
@@ -154,7 +356,7 @@ def _load_json(url: str) -> object:
     """
     try:
         # Every url is built in this module from a fixed https:// provider address.
-        with urlopen(url, timeout=10) as response:  # noqa: S310 - fixed https URLs
+        with urlopen(url, timeout=timeout) as response:  # noqa: S310 - fixed https URLs
             status = response.status
             body = response.read()
     except HTTPError as exc:
