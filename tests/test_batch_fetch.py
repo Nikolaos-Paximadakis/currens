@@ -630,3 +630,30 @@ def test_a_lone_pair_keeps_its_single_series_request(monkeypatch, tmp_path) -> N
     assert len(urls) == 1
     assert "/D.USD.EUR.SP00.A?" in urls[0]
     assert get_rate(MON, "USD", "EUR", db_path=db) == Decimal(1) / Decimal("1.05")
+
+
+def test_group_chunks_end_at_the_last_representable_date() -> None:
+    assert riksbank_group_chunks(date.max, date.max) == [(date.max, date.max)]
+
+
+def test_oversized_ecb_keys_read_as_unavailable_not_value_error(
+    providers, tmp_path
+) -> None:
+    db = tmp_path / "c.db"
+    providers.ecb = {"USD": {MON: 1.05}, "GBP": {MON: 0.83}, "JPY": {MON: 160.0}}
+    huge = "9" * 4301  # more digits than int() accepts from a string
+    body = json.loads(_ecb_batch_body({"GBP": {MON: 0.83}, "USD": {MON: 1.05}}))
+    series = body["dataSets"][0]["series"]
+    series["0:0:0:0:0"]["observations"] = {huge: [0.83]}
+    providers.ecb_batch_body = json.dumps(body).encode()
+
+    # A bad observation key fails its own series only.
+    with pytest.raises(RateProviderUnavailableError, match="names none of its"):
+        ensure_rates([("EUR", "USD"), ("EUR", "GBP")], MON, MON, db_path=db)
+    assert get_rate(MON, "EUR", "USD", db_path=db) == Decimal("1.05")
+
+    # A bad series key fails the batch, and each pair fetches on its own.
+    series[f"0:{huge}:0:0:0"] = series.pop("0:1:0:0:0")
+    providers.ecb_batch_body = json.dumps(body).encode()
+    ensure_rates([("EUR", "GBP"), ("EUR", "JPY")], MON, MON, db_path=db)
+    assert get_rate(MON, "EUR", "JPY", db_path=db) == Decimal("160.0")

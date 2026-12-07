@@ -294,6 +294,12 @@ def ensure_rates(
     *,
     db_path: str | Path | None = None,
 ) -> None:
+    """Make sure every weekday from start_date to end_date is cached for each pair.
+
+    `pairs` is read before the first request (up to its first unknown or unroutable pair), so
+    pairs from one provider can share one (#41); each pair is then checked and stored on its
+    own, in the order given.
+    """
     configure_service_database(db_path)
     planned, deferred_error = _plan_pairs(pairs)
     prefetched = _prefetch(
@@ -330,6 +336,12 @@ def ensure_rates_for_dates(
     *,
     db_path: str | Path | None = None,
 ) -> None:
+    """Make sure each of required_dates is cached for each pair.
+
+    `pairs` is read before the first request (up to its first unknown or unroutable pair), so
+    pairs from one provider can share one (#41); each pair is then checked and stored on its
+    own, in the order given.
+    """
     configure_service_database(db_path)
     normalized_dates = sorted(set(required_dates))
     if not normalized_dates:
@@ -505,7 +517,7 @@ def _prefetch(plans: Sequence[_PlannedFetch]) -> _Prefetched:
     """Fetch the series of every planned pair in one batch per provider (#41).
 
     A provider is batched only when that saves calls: the ECB for two or more series, the
-    Riksbank when group 130 needs fewer calls (one per year of the range) than one per
+    Riksbank when group 130 needs fewer calls (one per 365 days of the range) than one per
     series, and at most _RIKSBANK_GROUP_MAX_CALLS of them. A series not batched is fetched
     by its pair, as before. So is every series of a batch request that failed: a pair then
     gets its own request and outcome, as before #41, and the pairs processed before a

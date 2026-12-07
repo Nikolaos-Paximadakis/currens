@@ -162,7 +162,11 @@ def riksbank_group_chunks(start_date: date, end_date: date) -> list[tuple[date, 
     chunks: list[tuple[date, date]] = []
     current = start_date
     while current <= end_date:
-        chunk_end = min(end_date, current + timedelta(days=RIKSBANK_GROUP_MAX_DAYS - 1))
+        # Measured from end_date, so no date past it is ever made (that overflows at date.max).
+        if (end_date - current).days < RIKSBANK_GROUP_MAX_DAYS:
+            chunks.append((current, end_date))
+            break
+        chunk_end = current + timedelta(days=RIKSBANK_GROUP_MAX_DAYS - 1)
         chunks.append((current, chunk_end))
         current = chunk_end + timedelta(days=1)
     return chunks
@@ -297,13 +301,12 @@ def get_ecb_rates_for_currencies(
             len(parts) != len(_ECB_SERIES_DIMENSIONS)
             or parts[0] != "0"
             or parts[2:] != ["0", "0", "0"]
-            or not (parts[1].isascii() and parts[1].isdigit())
-            or int(parts[1]) >= len(currencies)
+            or (currency_index := _index(parts[1], len(currencies))) is None
         ):
             raise RateProviderUnavailableError(
                 f"Unexpected ECB series key {series_key!r} for {key}"
             )
-        code = currencies[int(parts[1])]
+        code = currencies[currency_index]
         if code not in results:
             raise RateProviderUnavailableError(
                 f"ECB returned a series for {code}, which {key} did not ask for"
@@ -332,15 +335,14 @@ def _ecb_series_rows(
     rows: list[dict[str, object]] = []
     for index in sorted(observations, key=str):
         position = str(index)
-        if not (position.isascii() and position.isdigit()) or int(position) >= len(
-            dates
-        ):
+        period_index = _index(position, len(dates))
+        if period_index is None:
             return RateProviderUnavailableError(
                 f"ECB observation key {position!r} for {key} names none of its "
                 f"{len(dates)} periods"
             )
         observation = observations[index]
-        day = dates[int(position)]
+        day = dates[period_index]
         if not is_list(observation) or not observation:
             return RateProviderUnavailableError(
                 f"Unexpected ECB observation for {key} on {day}: {observation!r}"
@@ -348,6 +350,18 @@ def _ecb_series_rows(
         rows.append({"date": day, "value": observation[0]})
     rows.sort(key=lambda row: str(row["date"]))
     return rows
+
+
+def _index(text: str, size: int) -> int | None:
+    """`text` as an index into a list of `size` items, or None unless it is one: plain ASCII
+    digits, short enough that `int` never refuses it (Python caps digits at 4300)."""
+    if not (text.isascii() and text.isdigit()):
+        return None
+    digits = text.lstrip("0") or "0"  # "007" is 7, as int() reads it
+    if len(digits) > len(str(size)):
+        return None
+    index = int(digits)
+    return index if index < size else None
 
 
 def _load_json(url: str, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> object:
