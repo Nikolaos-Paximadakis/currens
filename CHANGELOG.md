@@ -7,6 +7,8 @@ public API (see README, "Public API"), and the entry says so.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
 ### Changed
 
 - `ensure_rates` and `ensure_rates_for_dates` batch their provider requests (#41): the pairs
@@ -58,6 +60,7 @@ The first release on PyPI.
 - `python -m currens --init | --recreate [--db PATH]` creates or resets a cache.
 - Greek and English messages for the CLI, shipped in the wheel.
 
-[Unreleased]: https://github.com/Nikolaos-Paximadakis/currens/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Nikolaos-Paximadakis/currens/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Nikolaos-Paximadakis/currens/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Nikolaos-Paximadakis/currens/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Nikolaos-Paximadakis/currens/releases/tag/v0.1.0
