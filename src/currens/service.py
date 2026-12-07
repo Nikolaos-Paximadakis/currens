@@ -432,8 +432,8 @@ class _PlannedFetch:
 class _Prefetched:
     """Provider rows fetched in batches for several pairs (#41), handed to each pair in turn.
 
-    Each series is kept with the range it was fetched for, or with the error its batch (or,
-    for the ECB, that series alone) failed with.
+    Each series is kept with the range it was fetched for, or, for an ECB series that
+    alone was unreadable, with its error.
     """
 
     def __init__(self) -> None:
@@ -462,7 +462,7 @@ class _Prefetched:
         """The series' rows from start_date to end_date, or None when they were not
         prefetched (the pair then fetches them itself, as before #41).
 
-        :raises RateProviderUnavailableError: the error the series' batch failed with
+        :raises RateProviderUnavailableError: the error the series alone failed with
         """
         entry = self._series.get((provider, code))
         if entry is None or start_date < entry[0] or end_date > entry[1]:
@@ -496,13 +496,20 @@ def _provider_series(
     return provider, _code_from_id(foreign)
 
 
+# The Riksbank answers HTTP 429 after about 8 quick anonymous calls; a batch of group calls
+# stays well below that, so the pairs after it can still fetch on their own.
+_RIKSBANK_GROUP_MAX_CALLS = 3
+
+
 def _prefetch(plans: Sequence[_PlannedFetch]) -> _Prefetched:
     """Fetch the series of every planned pair in one batch per provider (#41).
 
     A provider is batched only when that saves calls: the ECB for two or more series, the
     Riksbank when group 130 needs fewer calls (one per year of the range) than one per
-    series. A series not batched is fetched by its pair, as before. A failed batch is kept
-    as the error of each of its series, raised when the first of their pairs is reached.
+    series, and at most _RIKSBANK_GROUP_MAX_CALLS of them. A series not batched is fetched
+    by its pair, as before. So is every series of a batch request that failed: a pair then
+    gets its own request and outcome, as before #41, and the pairs processed before a
+    failure are stored, so a caller that retries makes progress (e.g. past a 429).
     """
     prefetched = _Prefetched()
     groups: dict[RateProvider, list[tuple[str, _PlannedFetch]]] = {}
@@ -515,10 +522,10 @@ def _prefetch(plans: Sequence[_PlannedFetch]) -> _Prefetched:
         end_date = max(plan.end_date for _, plan in members)
         if len(codes) < 2:
             continue
-        if provider == "Riksbank" and len(
-            riksbank_group_chunks(start_date, end_date)
-        ) >= len(codes):
-            continue
+        if provider == "Riksbank":
+            group_calls = len(riksbank_group_chunks(start_date, end_date))
+            if group_calls >= len(codes) or group_calls > _RIKSBANK_GROUP_MAX_CALLS:
+                continue
         results: Mapping[str, Sequence[object] | RateProviderUnavailableError]
         try:
             if provider == "ECB":
@@ -528,7 +535,10 @@ def _prefetch(plans: Sequence[_PlannedFetch]) -> _Prefetched:
             else:
                 results = get_riksbank_group_rates(codes, start_date, end_date)
         except RateProviderUnavailableError as exc:
-            results = dict.fromkeys(codes, exc)
+            _LOGGER.info(
+                "%s batch failed, fetching per pair instead: %s", provider, exc
+            )
+            continue
         prefetched.add(provider, start_date, end_date, results)
     return prefetched
 

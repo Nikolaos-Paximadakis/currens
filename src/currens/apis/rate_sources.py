@@ -297,7 +297,7 @@ def get_ecb_rates_for_currencies(
             len(parts) != len(_ECB_SERIES_DIMENSIONS)
             or parts[0] != "0"
             or parts[2:] != ["0", "0", "0"]
-            or not parts[1].isdigit()
+            or not (parts[1].isascii() and parts[1].isdigit())
             or int(parts[1]) >= len(currencies)
         ):
             raise RateProviderUnavailableError(
@@ -332,7 +332,9 @@ def _ecb_series_rows(
     rows: list[dict[str, object]] = []
     for index in sorted(observations, key=str):
         position = str(index)
-        if not position.isdigit() or int(position) >= len(dates):
+        if not (position.isascii() and position.isdigit()) or int(position) >= len(
+            dates
+        ):
             return RateProviderUnavailableError(
                 f"ECB observation key {position!r} for {key} names none of its "
                 f"{len(dates)} periods"

@@ -321,7 +321,10 @@ def test_reverse_and_repeated_pairs_are_fetched_and_stored_once(
 
 @pytest.mark.parametrize(
     ("bad_pair", "error"),
-    [(("USD", "GBP"), UnsupportedCurrencyError), (("EUR", "XXX"), Exception)],
+    [
+        (("USD", "GBP"), UnsupportedCurrencyError),
+        (("EUR", "XXX"), UnsupportedCurrencyError),
+    ],
     ids=["no-provider", "unknown-code"],
 )
 def test_a_bad_pair_raises_after_the_pairs_before_it_are_stored(
@@ -358,7 +361,7 @@ def test_an_error_while_iterating_pairs_comes_after_earlier_pairs(
     assert get_rate(MON, "EUR", "USD", db_path=db) == Decimal("1.05")
 
 
-def test_failed_batch_fails_its_provider_pairs_after_earlier_ones(
+def test_provider_down_raises_after_earlier_pairs_are_stored(
     providers, tmp_path
 ) -> None:
     db = tmp_path / "c.db"
@@ -375,7 +378,52 @@ def test_failed_batch_fails_its_provider_pairs_after_earlier_ones(
 
     assert _row_count(db) == 2  # both Riksbank pairs, from one group call
     assert len(providers.calls("/ByGroup/130/")) == 1
-    assert len(providers.calls("/data/EXR/")) == 1  # one failed batch, not one per pair
+    # The failed batch, then the first ECB pair's own request, which raises.
+    assert len(providers.calls("/data/EXR/")) == 2
+
+
+def test_failed_ecb_batch_falls_back_to_one_request_per_pair(
+    providers, tmp_path
+) -> None:
+    db = tmp_path / "c.db"
+    providers.ecb = {"USD": {MON: 1.05}, "GBP": {MON: 0.83}}
+    providers.fail = {"+": 504}  # only the multi-key request, e.g. a timeout
+
+    ensure_rates([("EUR", "USD"), ("EUR", "GBP")], MON, MON, db_path=db)
+
+    assert _row_count(db) == 2
+    assert len(providers.urls) == 3
+
+
+def test_unreadable_ecb_batch_structure_falls_back_per_pair(
+    providers, tmp_path
+) -> None:
+    db = tmp_path / "c.db"
+    providers.ecb = {"USD": {MON: 1.05}, "GBP": {MON: 0.83}}
+    body = json.loads(_ecb_batch_body({"GBP": {MON: 0.83}, "USD": {MON: 1.05}}))
+    series = body["dataSets"][0]["series"]
+    series["0:\u00b2:0:0:0"] = series.pop("0:1:0:0:0")  # a digit, but not an ASCII one
+    providers.ecb_batch_body = json.dumps(body).encode()
+
+    ensure_rates([("EUR", "USD"), ("EUR", "GBP")], MON, MON, db_path=db)
+
+    assert get_rate(MON, "EUR", "USD", db_path=db) == Decimal("1.05")
+    assert len(providers.urls) == 3
+
+
+def test_a_bad_pair_in_ensure_rates_for_dates_raises_after_earlier_pairs(
+    providers, tmp_path
+) -> None:
+    db = tmp_path / "c.db"
+    providers.ecb = {"USD": {MON: 1.05}, "GBP": {MON: 0.83}}
+
+    with pytest.raises(UnsupportedCurrencyError):
+        ensure_rates_for_dates(
+            [("EUR", "USD"), ("EUR", "GBP"), ("USD", "GBP")], [MON], db_path=db
+        )
+
+    assert _row_count(db) == 2
+    assert len(providers.urls) == 1
 
 
 # --- Riksbank -----------------------------------------------------------------------------
@@ -429,6 +477,40 @@ def test_riksbank_group_is_fetched_in_chunks_of_a_year(providers, tmp_path) -> N
     ]
 
 
+def test_failed_group_chunk_falls_back_to_one_call_per_series(
+    providers, tmp_path
+) -> None:
+    db = tmp_path / "c.db"
+    start, end = date(2024, 1, 1), date(2025, 1, 31)
+    codes = ["USD", "NOK", "GBP"]
+    providers.riksbank = {
+        code: {d: 2.0 for d in _days(start, end) if d.weekday() < 5} for code in codes
+    }
+    providers.fail = {
+        "/130/2024-12-31/": 429
+    }  # the second chunk, after the first worked
+
+    ensure_rates([(code, "SEK") for code in codes], start, end, db_path=db)
+
+    assert len(providers.calls("/ByGroup/")) == 2
+    assert len(providers.urls) == 2 + 3
+
+
+def test_riksbank_group_is_capped_below_the_rate_limit(providers, tmp_path) -> None:
+    db = tmp_path / "c.db"
+    start, end = date(2021, 1, 4), date(2024, 12, 31)  # four group chunks
+    codes = ["USD", "NOK", "GBP", "DKK", "CHF"]
+    providers.riksbank = {
+        code: {d: 2.0 for d in _days(start, end) if d.weekday() < 5} for code in codes
+    }
+
+    ensure_rates([(code, "SEK") for code in codes], start, end, db_path=db)
+
+    assert len(riksbank_group_chunks(start, end)) == 4
+    assert providers.calls("/ByGroup/") == []
+    assert len(providers.urls) == 5
+
+
 @pytest.mark.parametrize(
     ("end", "chunks"),
     [
@@ -448,18 +530,15 @@ def test_group_chunks_hold_at_most_365_dates(end, chunks) -> None:
     assert riksbank_group_chunks(date(2024, 1, 2), date(2024, 1, 1)) == []
 
 
-def test_riksbank_group_row_without_series_id_is_unavailable(
-    monkeypatch, tmp_path
-) -> None:
+def test_riksbank_group_row_without_series_id_is_unavailable(monkeypatch) -> None:
+    # Such a row cannot be given to a pair; the batch fails and each pair fetches alone.
     body = json.dumps([{"date": MON.isoformat(), "value": 10.0}]).encode()
     monkeypatch.setattr(
         rate_sources, "urlopen", lambda url, timeout=None: _Response(200, body)
     )
 
     with pytest.raises(RateProviderUnavailableError, match="without a series id"):
-        ensure_rates(
-            [("USD", "SEK"), ("NOK", "SEK")], MON, MON, db_path=tmp_path / "c.db"
-        )
+        rate_sources.get_riksbank_group_rates(["USD", "NOK"], MON, MON)
 
 
 def test_recent_bank_day_gap_in_a_group_is_unavailable(providers, tmp_path) -> None:
