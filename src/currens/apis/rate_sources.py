@@ -355,9 +355,12 @@ def _ecb_series_rows(
 def _index(text: str, size: int) -> int | None:
     """`text` as an index into a list of `size` items, or None unless it is one: plain ASCII
     digits, short enough that `int` never refuses it (Python caps digits at 4300)."""
-    if not (text.isascii() and text.isdigit()) or len(text) > len(str(size)):
+    if not (text.isascii() and text.isdigit()):
         return None
-    index = int(text)
+    digits = text.lstrip("0") or "0"  # "007" is 7, as int() reads it
+    if len(digits) > len(str(size)):
+        return None
+    index = int(digits)
     return index if index < size else None
 
 

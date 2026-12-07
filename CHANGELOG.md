@@ -16,8 +16,8 @@ public API (see README, "Public API"), and the entry says so.
   less likely to hit the Riksbank's rate limit (HTTP 429). Outcomes stay per pair: each pair is
   checked, stored all or nothing and raises in the order given, with the same provenance
   (`series_id`, `inverted`) and Riksbank gap rules (#22) as before. A single pair, and `get_rate`,
-  make the same request as before. The `pairs` iterable is now read in full before the first
-  request, rather than one pair at a time.
+  make the same request as before. The `pairs` iterable is now read before the first request,
+  rather than one pair at a time.
 
 ## [0.1.1] - 2026-12-06
 
