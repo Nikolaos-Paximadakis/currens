@@ -294,6 +294,11 @@ def ensure_rates(
     *,
     db_path: str | Path | None = None,
 ) -> None:
+    """Make sure every weekday from start_date to end_date is cached for each pair.
+
+    `pairs` is read in full before any pair is fetched, so pairs from one provider can share a
+    request (#41); the pairs are then fetched, checked and stored one by one, in that order.
+    """
     configure_service_database(db_path)
     planned, deferred_error = _plan_pairs(pairs)
     prefetched = _prefetch(
@@ -330,6 +335,11 @@ def ensure_rates_for_dates(
     *,
     db_path: str | Path | None = None,
 ) -> None:
+    """Make sure each of required_dates is cached for each pair.
+
+    `pairs` is read in full before any pair is fetched, so pairs from one provider can share a
+    request (#41); the pairs are then fetched, checked and stored one by one, in that order.
+    """
     configure_service_database(db_path)
     normalized_dates = sorted(set(required_dates))
     if not normalized_dates:

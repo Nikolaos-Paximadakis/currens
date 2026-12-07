@@ -11,12 +11,13 @@ public API (see README, "Public API"), and the entry says so.
 
 - `ensure_rates` and `ensure_rates_for_dates` batch their provider requests (#41): the pairs
   routed to the ECB share one request, and the Riksbank pairs share one call to group 130 per
-  year of the span (at most three) when that is fewer calls than one per currency; if a batch
+  365 days of the span (at most three) when that is fewer calls than one per currency; if a batch
   request fails, each pair makes its own request as before. A large prefetch is then much
   less likely to hit the Riksbank's rate limit (HTTP 429). Outcomes stay per pair: each pair is
   checked, stored all or nothing and raises in the order given, with the same provenance
   (`series_id`, `inverted`) and Riksbank gap rules (#22) as before. A single pair, and `get_rate`,
-  make the same request as before.
+  make the same request as before. The `pairs` iterable is now read in full before the first
+  request, rather than one pair at a time.
 
 ## [0.1.1] - 2026-12-06
 
