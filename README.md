@@ -53,7 +53,7 @@ def rate_on_or_before(day: date, base: str, target: str) -> tuple[date, Decimal]
 # Saturday 19 April 2025 (Easter weekend): no rate that day or on Good Friday, so Thursday's.
 print(rate_on_or_before(date(2025, 4, 19), "EUR", "USD"))
 
-# Fetch the dates you will need up front, one provider request per pair.
+# Fetch the dates you will need up front; pairs from the same provider share a request.
 currens.ensure_rates_for_dates(
     [("EUR", "USD"), ("USD", "SEK")], [date(2025, 4, 14), date(2025, 4, 15)]
 )
@@ -93,8 +93,13 @@ currency to itself (`provider_for` raises `ValueError` for one, since no provide
   first to the last missing date for `ensure_rates_for_dates`), so dates already cached inside it
   may be fetched again and replaced with the same rate.
 - A rate cached for one direction also answers the reverse pair (its reciprocal).
-- Only successful answers are cached, and all or nothing: a request where any required date has
-  no rate stores none of them. A date with no rate is asked again next time, so a rate published
+- `ensure_rates` and `ensure_rates_for_dates` fetch several pairs from one provider together: one
+  ECB request for all of them, and from the Riksbank one request per year of the span (at most
+  three) when that is fewer than one per currency. If a batch request fails, each pair makes its
+  own request as before. Each pair is still checked and stored on its own, in the order given,
+  and the first pair that fails raises after the pairs before it are stored.
+- Only successful answers are cached, and all or nothing per pair: a pair where any required date
+  has no rate stores none of them. A date with no rate is asked again next time, so a rate published
   later in the day is picked up.
 - `get_rate`, `get_rate_record` and `ensure_rates_for_dates` require a rate for every date they
   are given. `ensure_rates` and `get_rates_for_period` require every weekday of the period, so a
